@@ -100,6 +100,8 @@ export const steamFailureText = (steam, t) => {
 export const steamDetailText = (steam, t, enabled) => {
   if (!steam) return t('steam.detail.loading');
   if (steam.available === false) return steam.reason || t('steam.err.dependency');
+  // 开关关掉后 main 侧的旧 online 快照可能还没被 logout 的状态覆盖，不能继续显示「已登录」。
+  if (!enabled) return t('steam.detail.disabled');
   if (steam.state === 'error') return steamFailureText(steam, t);
   if (steam.needsGuard) {
     if (steam.guardMode === 'confirm') {
@@ -118,13 +120,12 @@ export const steamDetailText = (steam, t, enabled) => {
       : (steam.pending ? t('steam.detail.pending', { text: steam.pending }) : t('steam.detail.playingEmpty'));
     return `${t('steam.detail.online', { name: identity })}\n${playing}`;
   }
-  if (!enabled) return t('steam.detail.disabled');
   return t('steam.detail.idle');
 };
 
 /** 状态牌上那个小圆点的颜色。「在线 / 报警 / 等着你动手」三种要区分。 */
-export const steamDotColor = (steam) => {
-  if (!steam || steam.available === false) return 'rgba(127, 127, 127, 0.5)';
+export const steamDotColor = (steam, enabled = true) => {
+  if (!steam || steam.available === false || !enabled) return 'rgba(127, 127, 127, 0.5)';
   if (steam.state === 'online') return '#22c55e';
   if (steam.state === 'error') return '#ef4444';
   if (steam.needsGuard) return '#f59e0b';
@@ -378,6 +379,11 @@ export const mountSteamPage = (container, { folium, controller, t, variant = 'se
 
     const result = await controller.steamLogin(details);
     const after = controller.getSteamSnapshot();
+    // 登录途中关掉总开关：取消不是失败，别再弹一条错误 toast。
+    if (result?.cancelled || !controller.getConfig().options.steamEnabled) {
+      update();
+      return;
+    }
     if (after.status?.needsGuard) {
       const guardStatus = after.status;
       const hint = guardStatus.guardMode === 'confirm'
@@ -397,12 +403,16 @@ export const mountSteamPage = (container, { folium, controller, t, variant = 'se
     }
     const result = await controller.steamSubmitGuard(code);
     guard.setValue('');
+    if (result?.cancelled || !controller.getConfig().options.steamEnabled) {
+      update();
+      return;
+    }
     if (result?.ok === false) toast(steamFailureText(controller.getSteamSnapshot().status, t), 'error');
     else toast(t('message.steamGuardSubmitted'), 'success');
     update();
   };
 
-  /** 退出登录：只断开这次连接，刷新令牌留着，下次启用模组还会自动登录回来。 */
+  /** 退出登录：断开并取消登录 / 重连，刷新令牌留着，下次打开开关还会恢复会话。 */
   const logout = async () => {
     await controller.steamLogout();
     toast(t('message.steamLoggedOut'));
@@ -411,14 +421,19 @@ export const mountSteamPage = (container, { folium, controller, t, variant = 'se
 
   /**
    * 换账号 / 忘记凭据：断开、删掉令牌、清掉参数里的账号名，然后把空表单摆回来。
-   * 两步都做是因为令牌才是「下次自动登录」的开关——只清账号名的话，一重启又登回旧账号。
+   * 只有确认令牌已经从本机删除后才清账号名并报成功；删除失败时提示重试、保留账号名。
    */
   const switchAccount = async ({ forgot = false } = {}) => {
     password = '';
     passwordInput.setValue('');
     guard.setValue('');
     persistAccount.cancel();
-    await controller.steamForget();
+    const result = await controller.steamForget();
+    if (!result || result.ok !== true) {
+      toast(t('message.steamForgetFailed'), 'error');
+      update();
+      return;
+    }
     write(() => controller.setOption('steamAccountName', ''));
     toast(forgot ? t('message.steamForgotten') : t('message.steamSwitchAccount'));
     update();
@@ -460,7 +475,7 @@ export const mountSteamPage = (container, { folium, controller, t, variant = 'se
     // 正在这个框里打字时不要用参数里的（可能还是节流前的旧值）覆盖它。
     if (document.activeElement !== account.input) account.setValue(config.options.steamAccountName);
 
-    status.dot.style.background = steamDotColor(steam);
+    status.dot.style.background = steamDotColor(steam, enabled);
     setText(status.title, enabled ? steamStateText(steam, t) : t('steam.state.idle'));
     setText(status.detail, steamDetailText(steam, t, enabled));
 

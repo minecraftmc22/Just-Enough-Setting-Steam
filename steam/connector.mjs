@@ -96,23 +96,32 @@ const describeError = (error) => {
  * @param {object} [options.storage] `api.storage`：异步的 get/set/has/delete/keys
  * @param {object} [options.log] `api.log`：info / warn / error
  */
-export const createSteamConnector = ({ storage, log = null } = {}) => {
+export const createSteamConnector = ({ storage, log = null, createSteamUser = null } = {}) => {
   const store = storage ?? createMemoryStorage();
   const logInfo = (message, ...rest) => log?.info?.(message, ...rest);
   const logWarn = (message, ...rest) => log?.warn?.(message, ...rest);
   const logError = (message, ...rest) => log?.error?.(message, ...rest);
+  const makeSteamUser = typeof createSteamUser === 'function'
+    ? createSteamUser
+    : (options) => new SteamUser(options);
 
   let client = null;
   let disposed = false;
+  /** 连接代次：每次断开/退出/取消登录都 +1，让挂起的 restore/login 在 await 之后自行作废。 */
+  let generation = 0;
   let guardCallback = null;
   let guardTimer = null;
   let publishTimer = null;
   let lastPublishAt = 0;
   /**
-   * 这次密码登录用的 LoginSession（steam-session 的实例，藏在 steam-user 里面）。
-   * 只为了「在手机 App 上确认」这条路：需要留着它继续轮询，也让用户还能补填验证码。
+   * 当前这次密码登录用的 LoginSession（steam-session 的实例，藏在 steam-user 里面）。
+   * 无论是不是「手机确认」那条路都留着引用：退出登录 / 关闭总开关时要 cancelLoginAttempt，
+   * 否则它会按自己的节奏继续轮询。
    */
   let authSession = null;
+  /** 已经因为关闭 / 退出 / 换账号而作废的登录会话；即使它的启动请求晚回来也不能再开始轮询。 */
+  const cancelledSessions = new WeakSet();
+  const cancelledError = () => ({ code: null, name: null, message: 'steam-cancelled' });
 
   const state = {
     available: true,
@@ -243,22 +252,98 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
     return { ok: true, applied: false };
   };
 
-  const detachClient = () => {
-    // 会话跟着连接一起作废：不取消的话它会继续按自己的节奏轮询，把已经放弃的登录又接回来。
+  /** 取消一个认证会话：取消轮询、关闭底层请求并摘掉监听。 */
+  const cancelSession = (session) => {
+    if (!session) return;
+    cancelledSessions.add(session);
     try {
-      authSession?.cancelLoginAttempt?.();
+      session.cancelLoginAttempt?.();
     } catch (error) {
       logWarn('could not cancel the Steam login session', error);
     }
-    authSession = null;
-    if (!client) return;
     try {
-      client.removeAllListeners();
-      client.logOff();
+      session.removeAllListeners?.();
+    } catch {
+      // 会话已经关闭
+    }
+  };
+
+  /** 取消正在进行的密码认证会话。 */
+  const cancelActiveLogin = () => {
+    const session = authSession;
+    authSession = null;
+    cancelSession(session);
+  };
+
+  /**
+   * 彻底作废一个 steam-user 客户端：关闭 autoRelogin、取消排队中的重连定时器，并让已经
+   * 排进事件循环的 logOn / _doConnection / 登录回包处理变成空操作；随后断开现有连接并摘掉全部监听。
+   * 仅用于退出登录、关闭总开关、换账号与停用。
+   */
+  const retireClient = (target) => {
+    if (!target) return;
+    try {
+      if (target.options && typeof target.options === 'object') target.options.autoRelogin = false;
+    } catch {
+      // options 只读的替身忽略
+    }
+    const hasDisconnect = typeof target._disconnect === 'function';
+    try {
+      target._connectionClosed = true;
+      target._cancelReconnectTimers?.(true);
+      target._doConnection = () => {};
+      target.logOn = () => {};
+      // 已经发出的连接 / 登录请求晚回来时，不能再触发重连、验证码提示或发包。
+      target._handleConnectionClose = () => {};
+      target._handleLogOff = () => {};
+      target._handleLogOnResponse = () => {};
+      target._enqueueLogonAttempt = () => {};
+      // webLogOn() 自己带一层失败重试循环（取 community cookie 失败会继续排定时器）；
+      // 退休后封死它和新的退避定时器，避免旧客户端晚到的失败回调继续联网。
+      target.webLogOn = () => {};
+      target._exponentialBackoff = () => Promise.resolve();
+      if (hasDisconnect) target._send = () => {};
+    } catch {
+      // 私有字段不可写时仍尝试断线
+    }
+    try {
+      target.removeAllListeners();
+      // 底层连接关闭时还可能有零星的 error 事件；保留一个空监听，别让它变成未捕获异常。
+      target.on?.('error', () => {});
+    } catch {
+      // 忽略
+    }
+    let closed = false;
+    try {
+      if (hasDisconnect) {
+        target._disconnect(true);
+        closed = true;
+      } else if (typeof target.logOff === 'function') {
+        target.logOff();
+      }
     } catch (error) {
       logWarn('could not close the Steam session', error);
     }
+    if (!closed) {
+      try {
+        target._connection?.end?.(true);
+      } catch {
+        // 已经断开
+      }
+    }
+  };
+
+  const detachClient = () => {
+    generation += 1;
+    if (publishTimer !== null) {
+      clearTimeout(publishTimer);
+      publishTimer = null;
+    }
+    clearGuard();
+    cancelActiveLogin();
+    const current = client;
     client = null;
+    retireClient(current);
   };
 
   /**
@@ -277,6 +362,8 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
   const hookAuthSession = (session) => {
     if (!session || session.__jesHooked || typeof session.startWithCredentials !== 'function') return;
     session.__jesHooked = true;
+    // 不管最后走验证码还是手机确认，都记下当前会话，退出时必须能 cancelLoginAttempt。
+    authSession = session;
 
     const guardTypes = SteamUser.EAuthSessionGuardType || {};
     const isConfirm = (type) => type === guardTypes.DeviceConfirmation || type === guardTypes.EmailConfirmation;
@@ -296,7 +383,20 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
 
     const start = session.startWithCredentials.bind(session);
     session.startWithCredentials = async (details) => {
-      const result = await start(details);
+      let result;
+      try {
+        result = await start(details);
+      } catch (error) {
+        // 会话在启动途中被取消：确保轮询不会因为这次失败请求的收尾而恢复。
+        if (cancelledSessions.has(session)) cancelSession(session);
+        throw error;
+      }
+      if (cancelledSessions.has(session) || disposed) {
+        // startWithCredentials 成功返回时会把 steam-session 的轮询标记复位，这里必须再取消一次。
+        cancelSession(session);
+        if (authSession === session) authSession = null;
+        return { actionRequired: true, validActions: [] };
+      }
       const actions = Array.isArray(result?.validActions) ? result.validActions : [];
       const confirm = actions.find((action) => isConfirm(action.type));
       if (!confirm) return result; // 只有验证码可用：原样交回 steam-user 走老路
@@ -309,8 +409,8 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
   };
 
   const attachClient = () => {
-    client = new SteamUser({
-      // 断线后自己重连；致命错误才会走到 'error'。
+    client = makeSteamUser({
+      // 连接期间断线后自己重连；关闭总开关 / 退出登录时 retireClient 会把 autoRelogin 关掉并作废旧实例。
       autoRelogin: true,
       // 默认会往 %localappdata%\doctormckay\node-steamuser 写服务器列表和 machine auth
       // token。模组不在用户目录里散布文件，所以关掉：主登录靠下面存下来的刷新令牌，
@@ -401,6 +501,8 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
   };
 
   const logOn = (details) => {
+    if (disposed) return { ok: false, error: cancelledError() };
+    if (client) detachClient();
     attachClient();
     state.state = STEAM_STATES.connecting;
     clearGuard();
@@ -441,18 +543,21 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
       };
     },
 
-    /** 启动时调用：有刷新令牌就直接恢复会话，没有就安静地待着。 */
+    /** 启动时调用：有刷新令牌就直接恢复会话，没有就安静地待着；中途关闭则作废这次恢复。 */
     async restore() {
+      const epoch = generation;
       let token = null;
+      let savedAccount = null;
       try {
         token = await store.get(STORAGE_KEYS.token);
-        const savedAccount = await store.get(STORAGE_KEYS.account);
-        if (typeof savedAccount === 'string') state.accountName = savedAccount;
+        savedAccount = await store.get(STORAGE_KEYS.account);
       } catch (error) {
         logWarn('could not read the Steam credentials', error);
       }
+      if (disposed || epoch !== generation) return { ok: true, restored: false, cancelled: true };
+      if (typeof savedAccount === 'string') state.accountName = savedAccount;
       touch();
-      if (!token || disposed) return { ok: true, restored: false };
+      if (!token) return { ok: true, restored: false };
       logInfo('restoring the Steam session from a refresh token');
       return { ok: true, restored: true, ...logOn({ refreshToken: token }) };
     },
@@ -463,14 +568,17 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
      */
     async login({ accountName, password, twoFactorCode, authCode } = {}) {
       const account = String(accountName ?? '').trim();
-      clearGuard();
       detachClient();
-      state.accountName = account;
+      const epoch = generation;
       try {
         if (account) await store.set(STORAGE_KEYS.account, account);
       } catch (error) {
         logWarn('could not store the Steam account name', error);
       }
+      if (disposed || epoch !== generation) {
+        return { ok: false, cancelled: true, error: cancelledError() };
+      }
+      state.accountName = account;
 
       const details = { accountName: account };
       const password_ = typeof password === 'string' ? password : '';
@@ -486,12 +594,18 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
       if (!password_ && !twoFactor && !emailCode) {
         // 只有账号名、什么都没给：没有令牌就没法登录。
         const token = await store.get(STORAGE_KEYS.token).catch(() => null);
+        if (disposed || epoch !== generation) {
+          return { ok: false, cancelled: true, error: cancelledError() };
+        }
         if (!token) {
           return { ok: false, error: setError(null, 'steam-password-required') };
         }
         return { ok: true, ...logOn({ refreshToken: token }) };
       }
 
+      if (disposed || epoch !== generation) {
+        return { ok: false, cancelled: true, error: cancelledError() };
+      }
       return { ok: true, ...logOn(details) };
     },
 
@@ -502,11 +616,16 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
 
       // 确认式的会话还活着：验证码交给它自己提交，轮询继续，登录也就不用重来一遍。
       if (authSession && state.state === STEAM_STATES.guard && typeof authSession.submitSteamGuardCode === 'function') {
+        const session = authSession;
+        const epoch = generation;
         const domain = state.guardDomain;
         clearGuard();
         try {
-          await authSession.submitSteamGuardCode(text);
+          await session.submitSteamGuardCode(text);
         } catch (error) {
+          if (disposed || epoch !== generation) {
+            return { ok: false, cancelled: true, error: cancelledError() };
+          }
           // 码不对只是这一步失败，别把整条会话打成 error —— Steam 还允许再试一次。
           const described = describeError(error);
           enterGuard({ mode: 'confirm', domain, wrong: true });
@@ -515,6 +634,9 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
           state.lastErrorName = described.name;
           touch();
           return { ok: false, error: described };
+        }
+        if (disposed || epoch !== generation) {
+          return { ok: false, cancelled: true, error: cancelledError() };
         }
         state.state = STEAM_STATES.connecting;
         clearError();
@@ -535,10 +657,9 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
       }
     },
 
-    /** 断开连接，但保留刷新令牌 —— 下次启用模组会自动登录回来。 */
+    /** 断开连接，并取消正在进行的登录 / 恢复 / 重连；保留刷新令牌，下次打开开关再恢复。 */
     logout() {
       detachClient();
-      clearGuard();
       state.state = STEAM_STATES.idle;
       state.steamId = '';
       state.personaName = '';
@@ -549,23 +670,47 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
       return { ok: true };
     },
 
-    /** 断开并忘掉令牌（换账号、或想把凭据从这台机器上抹掉时用）。 */
+    /** 断开并忘掉令牌；只有确认令牌确实从存储里删掉后才报告成功。 */
     async forget() {
       detachClient();
-      clearGuard();
-      try {
-        await store.delete(STORAGE_KEYS.token);
-        await store.delete(STORAGE_KEYS.account);
-      } catch (error) {
-        logWarn('could not clear the Steam credentials', error);
-      }
-      state.accountName = '';
       state.state = STEAM_STATES.idle;
       state.steamId = '';
       state.personaName = '';
       state.playing = '';
-      state.pending = '';
       state.onlineSince = 0;
+      touch();
+      let tokenError = null;
+      try {
+        await store.delete(STORAGE_KEYS.token);
+      } catch (error) {
+        tokenError = error;
+      }
+      if (!tokenError) {
+        try {
+          const remaining = await store.get(STORAGE_KEYS.token);
+          if (remaining !== null && remaining !== undefined && remaining !== '') {
+            tokenError = new Error('steam-token-still-present');
+          }
+        } catch (error) {
+          tokenError = error;
+        }
+      }
+      if (tokenError) {
+        logWarn('could not clear the Steam refresh token', tokenError);
+        const described = describeError(tokenError);
+        state.lastError = 'steam-forget-failed';
+        state.lastErrorCode = null;
+        state.lastErrorName = null;
+        touch();
+        return { ok: false, error: { ...described, message: described.message || 'steam-forget-failed' } };
+      }
+      try {
+        await store.delete(STORAGE_KEYS.account);
+      } catch (error) {
+        logWarn('could not clear the stored Steam account name', error);
+      }
+      state.accountName = '';
+      state.pending = '';
       clearError();
       touch();
       return { ok: true };
@@ -577,11 +722,6 @@ export const createSteamConnector = ({ storage, log = null } = {}) => {
 
     dispose() {
       disposed = true;
-      if (publishTimer !== null) {
-        clearTimeout(publishTimer);
-        publishTimer = null;
-      }
-      clearGuard();
       detachClient();
     },
   };

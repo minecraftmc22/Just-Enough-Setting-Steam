@@ -43,6 +43,7 @@ module.exports = function activate(api) {
   let connector = null;
   let loadFailure = '';
   let restored = false;
+  let restoreEpoch = 0;
 
   try {
     // eslint-disable-next-line global-require, import/no-dynamic-require
@@ -82,12 +83,18 @@ module.exports = function activate(api) {
     if (!connector) return unavailable();
     if (restored) return connector.status();
     restored = true;
-    await connector.restore();
+    const myEpoch = ++restoreEpoch;
+    const result = await connector.restore();
+    if (!result || result.ok === false || result.cancelled) {
+      // 快速关→开时，旧 restore 晚回不能把新一次打开设置的标记清掉。
+      if (restoreEpoch === myEpoch) restored = false;
+    }
     return connector.status();
   });
 
   api.rpc.handle('steam.login', async (details) => {
     if (!connector) return unavailable();
+    restoreEpoch += 1;
     restored = true;
     const result = await connector.login(details || {});
     return { ...result, status: connector.status() };
@@ -101,12 +108,26 @@ module.exports = function activate(api) {
 
   api.rpc.handle('steam.logout', () => {
     if (!connector) return unavailable();
-    return { ...call('logout'), status: connector.status() };
+    // 关闭总开关 / 退出登录都会走这里：重置恢复标记，下次重新打开开关才会再次 restore。
+    restoreEpoch += 1;
+    restored = false;
+    const result = call('logout');
+    return { ...(result && typeof result === 'object' ? result : { ok: true }), status: connector.status() };
   });
 
   api.rpc.handle('steam.forget', async () => {
     if (!connector) return unavailable();
-    await connector.forget();
+    let result;
+    try {
+      result = await connector.forget();
+    } catch (error) {
+      log?.warn?.('steam connector forget failed', error);
+      return { ok: false, error: { message: error?.message || String(error) }, status: connector.status() };
+    }
+    if (!result || result.ok !== true) {
+      return { ...(result && typeof result === 'object' ? result : {}), ok: false, status: connector.status() };
+    }
+    restoreEpoch += 1;
     restored = false;
     return { ok: true, status: connector.status() };
   });

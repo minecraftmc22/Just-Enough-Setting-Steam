@@ -263035,7 +263035,7 @@ var require_steam_user = __commonJS({
   }
 });
 
-// ../../v1.3.1/steam/connector.mjs
+// ../../steam/connector.mjs
 var connector_exports = {};
 __export(connector_exports, {
   MAX_PLAYING_LENGTH: () => MAX_PLAYING_LENGTH,
@@ -263089,18 +263089,22 @@ var describeError = (error) => {
     message: String(error.message || error)
   };
 };
-var createSteamConnector = ({ storage, log = null } = {}) => {
+var createSteamConnector = ({ storage, log = null, createSteamUser = null } = {}) => {
   const store = storage ?? createMemoryStorage();
   const logInfo = (message, ...rest) => log?.info?.(message, ...rest);
   const logWarn = (message, ...rest) => log?.warn?.(message, ...rest);
   const logError = (message, ...rest) => log?.error?.(message, ...rest);
+  const makeSteamUser = typeof createSteamUser === "function" ? createSteamUser : (options) => new import_steam_user.default(options);
   let client = null;
   let disposed = false;
+  let generation = 0;
   let guardCallback = null;
   let guardTimer = null;
   let publishTimer = null;
   let lastPublishAt = 0;
   let authSession = null;
+  const cancelledSessions = /* @__PURE__ */ new WeakSet();
+  const cancelledError = () => ({ code: null, name: null, message: "steam-cancelled" });
   const state = {
     available: true,
     reason: "",
@@ -263110,7 +263114,9 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
     personaName: "",
     guardDomain: null,
     guardWrong: false,
+    /** 'code' = 只能填验证码；'confirm' = 可以在手机 App / 邮箱里确认，也可以填码。 */
     guardMode: null,
+    /** 手机那边已经有动静（steam-session 的 remoteInteraction）。 */
     guardRemote: false,
     playing: "",
     pending: "",
@@ -263203,25 +263209,93 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
     }
     return { ok: true, applied: false };
   };
-  const detachClient = () => {
+  const cancelSession = (session) => {
+    if (!session) return;
+    cancelledSessions.add(session);
     try {
-      authSession?.cancelLoginAttempt?.();
+      session.cancelLoginAttempt?.();
     } catch (error) {
       logWarn("could not cancel the Steam login session", error);
     }
-    authSession = null;
-    if (!client) return;
     try {
-      client.removeAllListeners();
-      client.logOff();
+      session.removeAllListeners?.();
+    } catch {
+    }
+  };
+  const cancelActiveLogin = () => {
+    const session = authSession;
+    authSession = null;
+    cancelSession(session);
+  };
+  const retireClient = (target) => {
+    if (!target) return;
+    try {
+      if (target.options && typeof target.options === "object") target.options.autoRelogin = false;
+    } catch {
+    }
+    const hasDisconnect = typeof target._disconnect === "function";
+    try {
+      target._connectionClosed = true;
+      target._cancelReconnectTimers?.(true);
+      target._doConnection = () => {
+      };
+      target.logOn = () => {
+      };
+      target._handleConnectionClose = () => {
+      };
+      target._handleLogOff = () => {
+      };
+      target._handleLogOnResponse = () => {
+      };
+      target._enqueueLogonAttempt = () => {
+      };
+      target.webLogOn = () => {
+      };
+      target._exponentialBackoff = () => Promise.resolve();
+      if (hasDisconnect) target._send = () => {
+      };
+    } catch {
+    }
+    try {
+      target.removeAllListeners();
+      target.on?.("error", () => {
+      });
+    } catch {
+    }
+    let closed = false;
+    try {
+      if (hasDisconnect) {
+        target._disconnect(true);
+        closed = true;
+      } else if (typeof target.logOff === "function") {
+        target.logOff();
+      }
     } catch (error) {
       logWarn("could not close the Steam session", error);
     }
+    if (!closed) {
+      try {
+        target._connection?.end?.(true);
+      } catch {
+      }
+    }
+  };
+  const detachClient = () => {
+    generation += 1;
+    if (publishTimer !== null) {
+      clearTimeout(publishTimer);
+      publishTimer = null;
+    }
+    clearGuard();
+    cancelActiveLogin();
+    const current = client;
     client = null;
+    retireClient(current);
   };
   const hookAuthSession = (session) => {
     if (!session || session.__jesHooked || typeof session.startWithCredentials !== "function") return;
     session.__jesHooked = true;
+    authSession = session;
     const guardTypes = import_steam_user.default.EAuthSessionGuardType || {};
     const isConfirm = (type) => type === guardTypes.DeviceConfirmation || type === guardTypes.EmailConfirmation;
     try {
@@ -263236,7 +263310,18 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
     });
     const start = session.startWithCredentials.bind(session);
     session.startWithCredentials = async (details) => {
-      const result = await start(details);
+      let result;
+      try {
+        result = await start(details);
+      } catch (error) {
+        if (cancelledSessions.has(session)) cancelSession(session);
+        throw error;
+      }
+      if (cancelledSessions.has(session) || disposed) {
+        cancelSession(session);
+        if (authSession === session) authSession = null;
+        return { actionRequired: true, validActions: [] };
+      }
       const actions = Array.isArray(result?.validActions) ? result.validActions : [];
       const confirm = actions.find((action) => isConfirm(action.type));
       if (!confirm) return result;
@@ -263246,8 +263331,8 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
     };
   };
   const attachClient = () => {
-    client = new import_steam_user.default({
-      // 断线后自己重连；致命错误才会走到 'error'。
+    client = makeSteamUser({
+      // 连接期间断线后自己重连；关闭总开关 / 退出登录时 retireClient 会把 autoRelogin 关掉并作废旧实例。
       autoRelogin: true,
       // 默认会往 %localappdata%\doctormckay\node-steamuser 写服务器列表和 machine auth
       // token。模组不在用户目录里散布文件，所以关掉：主登录靠下面存下来的刷新令牌，
@@ -263322,6 +263407,8 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
     });
   };
   const logOn = (details) => {
+    if (disposed) return { ok: false, error: cancelledError() };
+    if (client) detachClient();
     attachClient();
     state.state = STEAM_STATES.connecting;
     clearGuard();
@@ -263360,18 +263447,21 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
         maxLength: MAX_PLAYING_LENGTH
       };
     },
-    /** 启动时调用：有刷新令牌就直接恢复会话，没有就安静地待着。 */
+    /** 启动时调用：有刷新令牌就直接恢复会话，没有就安静地待着；中途关闭则作废这次恢复。 */
     async restore() {
+      const epoch = generation;
       let token = null;
+      let savedAccount = null;
       try {
         token = await store.get(STORAGE_KEYS.token);
-        const savedAccount = await store.get(STORAGE_KEYS.account);
-        if (typeof savedAccount === "string") state.accountName = savedAccount;
+        savedAccount = await store.get(STORAGE_KEYS.account);
       } catch (error) {
         logWarn("could not read the Steam credentials", error);
       }
+      if (disposed || epoch !== generation) return { ok: true, restored: false, cancelled: true };
+      if (typeof savedAccount === "string") state.accountName = savedAccount;
       touch();
-      if (!token || disposed) return { ok: true, restored: false };
+      if (!token) return { ok: true, restored: false };
       logInfo("restoring the Steam session from a refresh token");
       return { ok: true, restored: true, ...logOn({ refreshToken: token }) };
     },
@@ -263381,14 +263471,17 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
      */
     async login({ accountName, password, twoFactorCode, authCode } = {}) {
       const account = String(accountName ?? "").trim();
-      clearGuard();
       detachClient();
-      state.accountName = account;
+      const epoch = generation;
       try {
         if (account) await store.set(STORAGE_KEYS.account, account);
       } catch (error) {
         logWarn("could not store the Steam account name", error);
       }
+      if (disposed || epoch !== generation) {
+        return { ok: false, cancelled: true, error: cancelledError() };
+      }
+      state.accountName = account;
       const details = { accountName: account };
       const password_ = typeof password === "string" ? password : "";
       if (password_) details.password = password_;
@@ -263401,10 +263494,16 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
       }
       if (!password_ && !twoFactor && !emailCode) {
         const token = await store.get(STORAGE_KEYS.token).catch(() => null);
+        if (disposed || epoch !== generation) {
+          return { ok: false, cancelled: true, error: cancelledError() };
+        }
         if (!token) {
           return { ok: false, error: setError(null, "steam-password-required") };
         }
         return { ok: true, ...logOn({ refreshToken: token }) };
+      }
+      if (disposed || epoch !== generation) {
+        return { ok: false, cancelled: true, error: cancelledError() };
       }
       return { ok: true, ...logOn(details) };
     },
@@ -263413,11 +263512,16 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
       const text = String(code ?? "").trim();
       if (!text) return { ok: false, error: { message: "steam-guard-empty" } };
       if (authSession && state.state === STEAM_STATES.guard && typeof authSession.submitSteamGuardCode === "function") {
+        const session = authSession;
+        const epoch = generation;
         const domain = state.guardDomain;
         clearGuard();
         try {
-          await authSession.submitSteamGuardCode(text);
+          await session.submitSteamGuardCode(text);
         } catch (error) {
+          if (disposed || epoch !== generation) {
+            return { ok: false, cancelled: true, error: cancelledError() };
+          }
           const described = describeError(error);
           enterGuard({ mode: "confirm", domain, wrong: true });
           state.lastError = described.message || "steam-guard-rejected";
@@ -263425,6 +263529,9 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
           state.lastErrorName = described.name;
           touch();
           return { ok: false, error: described };
+        }
+        if (disposed || epoch !== generation) {
+          return { ok: false, cancelled: true, error: cancelledError() };
         }
         state.state = STEAM_STATES.connecting;
         clearError();
@@ -263443,10 +263550,9 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
         return { ok: false, error: setError(error, "steam-guard-failed") };
       }
     },
-    /** 断开连接，但保留刷新令牌 —— 下次启用模组会自动登录回来。 */
+    /** 断开连接，并取消正在进行的登录 / 恢复 / 重连；保留刷新令牌，下次打开开关再恢复。 */
     logout() {
       detachClient();
-      clearGuard();
       state.state = STEAM_STATES.idle;
       state.steamId = "";
       state.personaName = "";
@@ -263456,23 +263562,47 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
       touch();
       return { ok: true };
     },
-    /** 断开并忘掉令牌（换账号、或想把凭据从这台机器上抹掉时用）。 */
+    /** 断开并忘掉令牌；只有确认令牌确实从存储里删掉后才报告成功。 */
     async forget() {
       detachClient();
-      clearGuard();
-      try {
-        await store.delete(STORAGE_KEYS.token);
-        await store.delete(STORAGE_KEYS.account);
-      } catch (error) {
-        logWarn("could not clear the Steam credentials", error);
-      }
-      state.accountName = "";
       state.state = STEAM_STATES.idle;
       state.steamId = "";
       state.personaName = "";
       state.playing = "";
-      state.pending = "";
       state.onlineSince = 0;
+      touch();
+      let tokenError = null;
+      try {
+        await store.delete(STORAGE_KEYS.token);
+      } catch (error) {
+        tokenError = error;
+      }
+      if (!tokenError) {
+        try {
+          const remaining = await store.get(STORAGE_KEYS.token);
+          if (remaining !== null && remaining !== void 0 && remaining !== "") {
+            tokenError = new Error("steam-token-still-present");
+          }
+        } catch (error) {
+          tokenError = error;
+        }
+      }
+      if (tokenError) {
+        logWarn("could not clear the Steam refresh token", tokenError);
+        const described = describeError(tokenError);
+        state.lastError = "steam-forget-failed";
+        state.lastErrorCode = null;
+        state.lastErrorName = null;
+        touch();
+        return { ok: false, error: { ...described, message: described.message || "steam-forget-failed" } };
+      }
+      try {
+        await store.delete(STORAGE_KEYS.account);
+      } catch (error) {
+        logWarn("could not clear the stored Steam account name", error);
+      }
+      state.accountName = "";
+      state.pending = "";
       clearError();
       touch();
       return { ok: true };
@@ -263482,11 +263612,6 @@ var createSteamConnector = ({ storage, log = null } = {}) => {
     },
     dispose() {
       disposed = true;
-      if (publishTimer !== null) {
-        clearTimeout(publishTimer);
-        publishTimer = null;
-      }
-      clearGuard();
       detachClient();
     }
   };

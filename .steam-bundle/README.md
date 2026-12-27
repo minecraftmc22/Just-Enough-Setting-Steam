@@ -25,8 +25,8 @@ node .steam-bundle/build.mjs            # 缺省指向本仓库根（模组目�
 | lzma（运行时包，进 `steam/deps/lzma`） | 2.3.2 |
 | 其余依赖 | 见 `package-lock.json`，全部精确钉死 |
 
-仓库里现行的 `steam/vendor.cjs`：8,284,751 B，sha256
-`6e99e810957b27c5827298014d27119823b599c93494e9edd3cf0757b2ffde12`。
+仓库里现行的 `steam/vendor.cjs`：8,289,085 B，sha256
+`03757712a169dfbbe2106b7df1f6850f3b5432b9e366e3ab06cb5ce439eb9dbc`。
 用这里钉死的依赖与参数重新构建后，请核对它的 sha256 与这行一致（「逐字节一致」是最初
 v1.3.1 快照时在本机两次独立 `npm ci` + 构建上验证过的性质；换目录名时仅差 esbuild 给入口
 文件写的那一行模块路径注释，路径跟着构建时的目录变）。
